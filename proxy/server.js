@@ -1,43 +1,58 @@
+// server.js
 import express from "express";
 import fetch from "node-fetch";
 
 const app = express();
-const PORT = process.env.PORT || 8080;
 
-// Skimmer public API
+// ----- Config -----
+const PORT = process.env.PORT || 10000;
+const ALLOW_ORIGIN = process.env.ALLOW_ORIGIN; // e.g. https://nevergreenpools.zendesk.com
 const SKIMMER_BASE = process.env.SKIMMER_BASE || "https://publicapi.getskimmer.com";
+const SKIMMER_COMPANY_ID = process.env.SKIMMER_COMPANY_ID;
+const SKIMMER_API_KEY = process.env.SKIMMER_API_KEY;
 
-// Required auth (set these in your hosting provider env vars)
-const COMPANY_ID = process.env.SKIMMER_COMPANY_ID;
-const API_KEY = process.env.SKIMMER_API_KEY;
-
-// Optional CORS allowlist: set ALLOW_ORIGIN to your Zendesk subdomain origin, e.g. https://yourdomain.zendesk.com
-const ALLOW_ORIGIN = process.env.ALLOW_ORIGIN || "*";
-
-if (!COMPANY_ID || !API_KEY) {
-  console.error("Missing SKIMMER_COMPANY_ID or SKIMMER_API_KEY");
-}
-
+// ----- CORS (for ZAF iframe preflight) -----
 app.use((req, res, next) => {
-  res.setHeader("Access-Control-Allow-Origin", ALLOW_ORIGIN);
+  res.setHeader("Access-Control-Allow-Origin", ALLOW_ORIGIN || "*");
+  res.setHeader("Vary", "Origin");
   res.setHeader("Access-Control-Allow-Methods", "GET,OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type");
-  if (req.method === "OPTIONS") return res.sendStatus(200);
+  res.setHeader(
+    "Access-Control-Allow-Headers",
+    "Content-Type, X-Requested-With, Authorization, skimmer-company-id, skimmer-api-key"
+  );
+  res.setHeader("Access-Control-Max-Age", "86400");
+  if (req.method === "OPTIONS") return res.status(204).end();
   next();
 });
 
-function authHeaders() {
-  return {
-    "skimmer-api-key": API_KEY,
-    "skimmer-company-id": COMPANY_ID,
-    "Accept": "application/json",
-  };
+app.get("/", (_req, res) => res.type("text/plain").send("Skimmer proxy is up"));
+
+// ----- Helpers -----
+async function skimmerGet(path) {
+  const url = `${SKIMMER_BASE.replace(/\/$/, "")}/${path.replace(/^\//, "")}`;
+  const resp = await fetch(url, {
+    headers: {
+      "skimmer-company-id": SKIMMER_COMPANY_ID,
+      "skimmer-api-key": SKIMMER_API_KEY,
+      accept: "application/json",
+    },
+  });
+  const text = await resp.text();
+  let json = null;
+  try { json = JSON.parse(text); } catch {}
+  if (!resp.ok) {
+    const err = new Error(`Skimmer ${resp.status}`);
+    err.status = resp.status;
+    err.body = text.slice(0, 1000);
+    throw err;
+  }
+  return json ?? {};
 }
 
-// Normalize Skimmer responses into the shape used by the app
-function normalize(raw) {
+function normalize(detail) {
+  if (detail && (detail.customer || detail.serviceLocation)) return detail; // already normalized
+  const raw = detail || {};
   const customer = raw.customer || {};
-  const svc = raw.service_location || raw.serviceLocation || {};
   return {
     customer: {
       firstName: customer.first_name,
@@ -60,86 +75,63 @@ function normalize(raw) {
       email4: customer.emails?.[3],
       tags: customer.tags,
       notes: customer.notes,
-      firstServiceDate: customer.first_service_date
+      firstServiceDate: customer.first_service_date,
     },
     serviceLocation: {
-      address: svc.address?.line1,
-      city: svc.address?.city,
-      state: svc.address?.state,
-      zip: svc.address?.zip,
-      gateCode: svc.gate_code,
-      dogsName: svc.dogs_name,
-      rate: svc.rate,
-      rateType: svc.rate_type,
-      laborCost: svc.labor_cost,
-      laborCostType: svc.labor_cost_type,
-      minutesAtStop: svc.minutes_at_stop,
-      notes: svc.notes
+      address: raw.address?.line1,
+      city: raw.address?.city,
+      state: raw.address?.state,
+      zip: raw.address?.zip,
+      gateCode: raw.gate_code,
+      dogsName: raw.dogs_name,
+      rate: raw.rate,
+      rateType: raw.rate_type,
+      laborCost: raw.labor_cost,
+      laborCostType: raw.labor_cost_type,
+      minutesAtStop: raw.minutes_at_stop,
+      notes: raw.notes,
     },
-    routeAssignments: (raw.route_assignments||raw.routeAssignments||[]).map(r => ({
-      tech: r.tech_name || r.tech,
-      dayOfWeek: r.day_of_week || r.dayOfWeek,
-      stopAfter: r.stop_after || r.stopAfter,
-      skipWeeks: r.skip_weeks || r.skipWeeks
-    })),
-    workOrders: (raw.work_orders||raw.workOrders||[]).map(w => ({
-      workOrderType: w.type || w.workOrderType,
-      serviceDate: w.service_date || w.serviceDate,
-      estimatedMinutes: w.estimated_minutes || w.estimatedMinutes,
-      scheduledTime: w.scheduled_time || w.scheduledTime
-    })),
-    recurringSchedules: (raw.recurring_schedules||raw.recurringSchedules||[]).map(w => ({
-      workOrderType: w.type || w.workOrderType,
-      tech: w.tech_name || w.tech,
-      lastFinishedDate: w.last_finished_date || w.lastFinishedDate
-    })),
-    reminders: (raw.reminders||[]).map(w => ({
-      workOrderType: w.type || w.workOrderType,
-      lastFinishedDate: w.last_finished_date || w.lastFinishedDate
-    })),
-    links: raw.links || {}
+    routeAssignments: raw.routeAssignments || [],
+    workOrders: raw.workOrders || [],
+    recurringSchedules: raw.recurringSchedules || [],
+    reminders: raw.reminders || [],
+    links: raw.links || {},
   };
 }
 
+// ----- Route your app calls -----
 app.get("/skimmer/customer", async (req, res) => {
-  const { email, customerCode, phone } = req.query;
   try {
-    // Use the ServiceLocations endpoint with Filters; adjust to your tenant's field names as needed.
-    const url = new URL(`${SKIMMER_BASE}/ServiceLocations`);
-    const filters = [];
-    if (customerCode) filters.push(`CustomCode,eq,${customerCode}`);
-    if (email)       filters.push(`Email,eq,${email}`);
-    if (phone)       filters.push(`Phone,eq,${phone}`);
-    if (filters.length) url.searchParams.set("Filters", filters.join(","));
-
-    const r = await fetch(url, { headers: authHeaders() });
-    if (!r.ok) {
-      const text = await r.text();
-      return res.status(r.status).send(text);
+    const { email, customerCode } = req.query;
+    if (!email && !customerCode) {
+      return res.status(400).json({ error: "email or customerCode is required" });
     }
-    const list = await r.json();
-    const first = list?.items?.[0] || list?.Items?.[0];
-    if (!first) return res.json({}); // no match
 
-    const id = first.id || first.Id || first.ID;
-    const detailResp = await fetch(`${SKIMMER_BASE}/ServiceLocations/${id}`, { headers: authHeaders() });
-    const detail = await detailResp.json();
+    // Find service location by email or code
+    const filters = [];
+    if (email) filters.push(`Email,eq,${email}`);
+    if (customerCode) filters.push(`Code,eq,${customerCode}`);
+    const list = await skimmerGet(`ServiceLocations${filters.length ? `?Filters=${encodeURIComponent(filters.join(","))}` : ""}`);
+    const items = list.items || list.Items || [];
+    if (!items.length) return res.json({}); // not found
 
-    // Shape into a single object the app expects
-    const raw = {
-      customer: detail.customer,
-      service_location: detail,
-      route_assignments: detail.routeAssignments,
-      work_orders: detail.workOrders,
-      recurring_schedules: detail.recurringSchedules,
-      reminders: detail.reminders,
-      links: detail.links
-    };
+    const id = items[0].id || items[0].Id || items[0].ID;
+    const detail = await skimmerGet(`ServiceLocations/${id}`);
+    const data = normalize(detail);
 
-    res.json(normalize(raw));
+    const firstService =
+      data.customer?.firstServiceDate ||
+      (data.workOrders || []).find(w => /new customer set up \(sop\)/i.test(w.workOrderType || w.type || ""))?.serviceDate ||
+      null;
+
+    const tech = (data.routeAssignments || [])[0]?.tech || (data.recurringSchedules || [])[0]?.tech || "";
+    const rate = (data.serviceLocation?.rate ?? "").toString();
+    const code = data.customer?.customerCode || "";
+
+    res.setHeader("Cache-Control", "no-store");
+    res.json({ ...data, firstServiceDate: firstService, tech, rate, customerCode: code });
   } catch (e) {
-    console.error(e);
-    res.status(500).json({ error: "proxy_error", message: e.message });
+    res.status(e.status || 500).json({ error: String(e.message || "proxy_error"), status: e.status || 500, body: e.body });
   }
 });
 
